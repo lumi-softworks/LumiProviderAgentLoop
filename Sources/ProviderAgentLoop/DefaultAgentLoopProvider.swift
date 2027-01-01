@@ -557,6 +557,7 @@ public final class DefaultAgentLoopProvider: AgentLoopProviding, SuperLog {
         let level = conversations.automationLevel(for: conversationID)
         let language = languagePreference(for: conversationID)
         let route = modelRoutes[conversationID] ?? resolveModelRoute(for: conversationID)
+        let executionMode = route?.providerInfo.executionMode ?? .native
         // 模型能力过滤：明确声明「不支持工具」的模型不得收到工具 Schema。
         //
         // `LLMModelInfo.supportsTools` 是模型的能力契约，不只是列表展示用的
@@ -565,7 +566,8 @@ public final class DefaultAgentLoopProvider: AgentLoopProviding, SuperLog {
         // 生成它声明不支持的工具调用，又白白消耗工具 Schema 的上下文预算，
         // 上游还可能直接报协议错误。
         let modelAllowsTools = route?.modelInfo.supportsTools != false
-        let tools = (level.allowsTools && modelAllowsTools) ? toolManager.allTools() : []
+        // 外部 Agent 托管模式（如 CLI 自带工具循环）自行管理工具，不再下发原生工具 Schema。
+        let tools = (level.allowsTools && modelAllowsTools && executionMode == .native) ? toolManager.allTools() : []
         let schemas = tools.compactMap { tool in
             LLMFunctionSchema(name: tool.name, description: tool.description(for: language), parameters: tool.inputSchema(for: language))
         }
@@ -586,7 +588,7 @@ public final class DefaultAgentLoopProvider: AgentLoopProviding, SuperLog {
         )
         var preparedMessages = llmHistory
         if let lifecycleHooks {
-            let result = await lifecycleHooks.runWillSendToLLM(WillSendToLLMContext(messages: llmHistory, conversationID: conversationID))
+            let result = await lifecycleHooks.runWillSendToLLM(WillSendToLLMContext(messages: llmHistory, conversationID: conversationID, executionMode: executionMode))
             preparedMessages = result.messages
         }
         let reasoningEffort = conversations.reasoningEffortOptional(for: conversationID)
@@ -788,8 +790,9 @@ public final class DefaultAgentLoopProvider: AgentLoopProviding, SuperLog {
             // 生成它声明不支持的工具调用，又白白消耗工具 Schema 的上下文预算，
             // 上游还可能直接报协议错误。
             let legacyRoute = modelRoutes[conversationID] ?? resolveModelRoute(for: conversationID)
+            let executionMode = legacyRoute?.providerInfo.executionMode ?? .native
             let modelAllowsTools = legacyRoute?.modelInfo.supportsTools != false
-            let tools = (automationLevel.allowsTools && modelAllowsTools) ? toolManager.allTools() : []
+            let tools = (automationLevel.allowsTools && modelAllowsTools && executionMode == .native) ? toolManager.allTools() : []
             let schemas = tools.compactMap { tool -> LLMFunctionSchema? in
                 let language = languagePreference(for: conversationID)
                 return LLMFunctionSchema(
@@ -823,7 +826,8 @@ public final class DefaultAgentLoopProvider: AgentLoopProviding, SuperLog {
             if let lifecycleHooks {
                 let ctx = WillSendToLLMContext(
                     messages: llmHistory,
-                    conversationID: conversationID
+                    conversationID: conversationID,
+                    executionMode: executionMode
                 )
                 let result = await lifecycleHooks.runWillSendToLLM(ctx)
                 preparedMessages = result.messages

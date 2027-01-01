@@ -3,6 +3,7 @@ import KitAgentTool
 import KitLLM
 import ProviderConversation
 import ProviderLLMManager
+import ProviderLifecycleHooks
 import ProviderMessage
 import ProviderMessageStreaming
 import ProviderToolManager
@@ -67,13 +68,18 @@ struct DefaultAgentLoopToolCapabilityTests {
     private final class ToolCapabilityProvider: SuperLLMProvider {
         let providerInfo: LLMProviderInfo
 
-        init(modelID: String, supportsTools: Bool) {
+        init(
+            modelID: String,
+            supportsTools: Bool,
+            executionMode: LLMProviderExecutionMode = .native
+        ) {
             providerInfo = LLMProviderInfo(
                 id: "tool-capability-provider",
                 displayName: "Tool Capability Provider",
                 defaultModel: modelID,
                 models: [LLMModelInfo(id: modelID, supportsTools: supportsTools)],
-                isLocal: true
+                isLocal: true,
+                executionMode: executionMode
             )
         }
 
@@ -190,4 +196,64 @@ struct DefaultAgentLoopToolCapabilityTests {
             "支持工具的模型应正常收到工具 Schema，实际 \(request.tools?.map(\.name) ?? [])"
         )
     }
+
+    @Test("供应商声明外部 Agent 托管模式时请求不带工具 Schema")
+    func requestOmitsToolsWhenProviderUsesExternalAgent() async throws {
+        let provider = ToolCapabilityProvider(
+            modelID: "external-cli",
+            supportsTools: true,
+            executionMode: .externalAgent
+        )
+        let llmManager = ToolRecordingLLMManager(provider: provider)
+        let messages = DefaultMessageManager()
+        let conversationID = UUID()
+        messages.insertMessage(Message(conversationID: conversationID, role: .user, content: "hi"), to: conversationID)
+
+        let loop = DefaultAgentLoopProvider(
+            messages: messages,
+            llmManager: llmManager,
+            toolManager: SingleToolManager(tool: CapabilityDemoTool()),
+            streaming: DefaultMessageStreamingProviding(),
+            conversations: DefaultConversationManager()
+        )
+
+        _ = try await loop.runTurn(in: conversationID)
+
+        let request = try #require(llmManager.requests.first, "本轮应发出过一次 LLM 请求")
+        #expect(
+            request.tools == nil || request.tools?.isEmpty == true,
+            "外部 Agent 托管模式不应下发原生工具 Schema，实际 \(request.tools?.map(\.name) ?? [])"
+        )
+    }
+
+    @Test("willSendToLLM 钩子上下文透传路由供应商的执行模式")
+    func willSendContextCarriesRouteExecutionMode() async throws {
+        for mode in [LLMProviderExecutionMode.native, .externalAgent] {
+            let provider = ToolCapabilityProvider(modelID: "m1", supportsTools: true, executionMode: mode)
+            let llmManager = ToolRecordingLLMManager(provider: provider)
+            let messages = DefaultMessageManager()
+            let conversationID = UUID()
+            messages.insertMessage(Message(conversationID: conversationID, role: .user, content: "hi"), to: conversationID)
+
+            let hooks = DefaultLifecycleHooksProvider()
+            var seenModes: [LLMProviderExecutionMode] = []
+            hooks.addWillSendToLLMHook { context in
+                seenModes.append(context.executionMode)
+                return context
+            }
+
+            let loop = DefaultAgentLoopProvider(
+                messages: messages,
+                llmManager: llmManager,
+                toolManager: SingleToolManager(tool: CapabilityDemoTool()),
+                streaming: DefaultMessageStreamingProviding(),
+                conversations: DefaultConversationManager()
+            )
+            loop.setLifecycleHooks(hooks)
+
+            _ = try await loop.runTurn(in: conversationID)
+            #expect(seenModes.first == mode, "期望透传 \(mode)，实际 \(seenModes)")
+        }
+    }
 }
+
